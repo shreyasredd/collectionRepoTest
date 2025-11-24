@@ -1,0 +1,71 @@
+# Ingress Controller Configuration (NGINX)
+# This manifest requires an ingress controller to be installed (e.g., nginx-ingress, traefik)
+# Install NGINX Ingress Controller: kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.8.1/deploy/static/provider/cloud/deploy.yaml
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: credit-enforcement-ingress
+  namespace: credit-enforcement
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    # Uncomment for SSL/TLS termination
+    # cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    # nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  # Uncomment for SSL/TLS configuration
+  # tls:
+  #   - hosts:
+  #       - api.yourdomain.com
+  #     secretName: credit-enforcement-tls
+  rules:
+    - host: api.yourdomain.com  # Replace with your domain
+      http:
+        paths:
+          # API Gateway - main entry point
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port:
+                  number: 8080
+
+          # Direct access to Eureka Server Dashboard (optional, for monitoring)
+          - path: /eureka
+            pathType: Prefix
+            backend:
+              service:
+                name: eureka-server
+                port:
+                  number: 8761
+
+---
+# Alternative: Simple HTTP Ingress without host (for local/testing)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: credit-enforcement-ingress-local
+  namespace: credit-enforcement
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port:
+                  number: 8080

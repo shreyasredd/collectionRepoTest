@@ -1,0 +1,11 @@
+# Kubernetes configuration files with sensitive data
+*-secrets.yaml
+secrets/
+
+# Environment-specific configurations
+*.env
+.env.*
+
+# Backup files
+*.bak
+*.backup

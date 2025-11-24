@@ -1,0 +1,179 @@
+name: Deploy to Kubernetes
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      image_tag:
+        description: 'Image tag to deploy (leave empty for latest commit SHA)'
+        required: false
+        type: string
+  workflow_run:
+    workflows: ["Build and Push Docker Images"]
+    types:
+      - completed
+    branches:
+      - main
+      - staging
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'production') || 'staging' }}
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set environment variables
+        id: vars
+        run: |
+          if [ "${{ github.event.inputs.image_tag }}" != "" ]; then
+            IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          else
+            IMAGE_TAG="${{ github.sha }}"
+          fi
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_OUTPUT
+          echo "NAMESPACE=credit-enforcement-${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'prod') || 'staging' }}" >> $GITHUB_OUTPUT
+          echo "REGISTRY=ghcr.io" >> $GITHUB_OUTPUT
+
+      - name: Configure Kubernetes credentials
+        uses: azure/k8s-set-context@v3
+        with:
+          method: kubeconfig
+          kubeconfig: ${{ secrets.KUBE_CONFIG }}
+
+      - name: Create namespace if not exists
+        run: |
+          kubectl create namespace ${{ steps.vars.outputs.NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create Docker registry secret
+        run: |
+          kubectl create secret docker-registry ghcr-secret \
+            --docker-server=${{ steps.vars.outputs.REGISTRY }} \
+            --docker-username=${{ github.actor }} \
+            --docker-password=${{ secrets.GITHUB_TOKEN }} \
+            --namespace=${{ steps.vars.outputs.NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Update image tags in manifests
+        run: |
+          cd k8s
+          for file in 06-eureka-server.yaml 07-access-management-service.yaml 08-master-data-service.yaml 09-case-sourcing-service.yaml 10-allocation-reallocation-service.yaml 11-communication-service.yaml 12-api-gateway.yaml; do
+            sed -i "s|YOUR_DOCKER_REGISTRY|${{ steps.vars.outputs.REGISTRY }}/${{ github.repository_owner }}/credit-enforcement|g" $file
+            sed -i "s|:latest|:${{ steps.vars.outputs.IMAGE_TAG }}|g" $file
+            sed -i "s|namespace: credit-enforcement|namespace: ${{ steps.vars.outputs.NAMESPACE }}|g" $file
+          done
+
+          # Update other manifests
+          for file in 01-namespace.yaml 02-configmap.yaml 03-secrets.yaml 04-postgres-statefulset.yaml 05-redis-deployment.yaml 13-ingress.yaml; do
+            sed -i "s|namespace: credit-enforcement|namespace: ${{ steps.vars.outputs.NAMESPACE }}|g" $file
+          done
+
+          # Update namespace name
+          sed -i "s|name: credit-enforcement|name: ${{ steps.vars.outputs.NAMESPACE }}|g" 01-namespace.yaml
+
+      - name: Create secrets from GitHub Secrets
+        run: |
+          kubectl create secret generic app-secrets \
+            --from-literal=POSTGRES_USER=${{ secrets.POSTGRES_USER }} \
+            --from-literal=POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }} \
+            --from-literal=JWT_SECRET=${{ secrets.JWT_SECRET }} \
+            --namespace=${{ steps.vars.outputs.NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          kubectl create secret generic postgres-secret \
+            --from-literal=POSTGRES_USER=${{ secrets.POSTGRES_USER }} \
+            --from-literal=POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }} \
+            --from-literal=POSTGRES_DB=${{ secrets.POSTGRES_DB || 'staging_db' }} \
+            --namespace=${{ steps.vars.outputs.NAMESPACE }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy infrastructure (PostgreSQL, Redis, Eureka)
+        run: |
+          cd k8s
+          kubectl apply -f 01-namespace.yaml
+          kubectl apply -f 02-configmap.yaml
+          kubectl apply -f 04-postgres-statefulset.yaml
+          kubectl apply -f 05-redis-deployment.yaml
+          kubectl apply -f 06-eureka-server.yaml
+
+      - name: Wait for infrastructure to be ready
+        run: |
+          echo "Waiting for PostgreSQL..."
+          kubectl wait --for=condition=ready pod -l app=postgres -n ${{ steps.vars.outputs.NAMESPACE }} --timeout=300s || true
+
+          echo "Waiting for Redis..."
+          kubectl wait --for=condition=ready pod -l app=redis -n ${{ steps.vars.outputs.NAMESPACE }} --timeout=180s || true
+
+          echo "Waiting for Eureka Server..."
+          kubectl wait --for=condition=ready pod -l app=eureka-server -n ${{ steps.vars.outputs.NAMESPACE }} --timeout=300s || true
+
+      - name: Deploy microservices
+        run: |
+          cd k8s
+          kubectl apply -f 07-access-management-service.yaml
+          sleep 30
+          kubectl apply -f 08-master-data-service.yaml
+          kubectl apply -f 09-case-sourcing-service.yaml
+          kubectl apply -f 10-allocation-reallocation-service.yaml
+          kubectl apply -f 11-communication-service.yaml
+
+      - name: Deploy API Gateway
+        run: |
+          cd k8s
+          kubectl apply -f 12-api-gateway.yaml
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for microservices to be ready..."
+          kubectl wait --for=condition=ready pod -l app=access-management-service -n ${{ steps.vars.outputs.NAMESPACE }} --timeout=300s || true
+          kubectl wait --for=condition=ready pod -l app=api-gateway -n ${{ steps.vars.outputs.NAMESPACE }} --timeout=300s || true
+
+      - name: Deploy Ingress (production only)
+        if: github.event.inputs.environment == 'production' || github.ref == 'refs/heads/main'
+        run: |
+          cd k8s
+          kubectl apply -f 13-ingress.yaml
+
+      - name: Get deployment status
+        if: always()
+        run: |
+          echo "=== Deployment Status ==="
+          kubectl get all -n ${{ steps.vars.outputs.NAMESPACE }}
+          echo ""
+          echo "=== Services ==="
+          kubectl get svc -n ${{ steps.vars.outputs.NAMESPACE }}
+          echo ""
+          echo "=== Pods ==="
+          kubectl get pods -n ${{ steps.vars.outputs.NAMESPACE }}
+
+      - name: Generate deployment summary
+        if: always()
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'production') || 'staging' }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Namespace:** ${{ steps.vars.outputs.NAMESPACE }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Image Tag:** ${{ steps.vars.outputs.IMAGE_TAG }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Deployed Services:" >> $GITHUB_STEP_SUMMARY
+          kubectl get pods -n ${{ steps.vars.outputs.NAMESPACE }} -o wide >> $GITHUB_STEP_SUMMARY || true
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed. Consider rolling back..."
+          kubectl rollout undo deployment/api-gateway -n ${{ steps.vars.outputs.NAMESPACE }} || true
+          kubectl rollout undo deployment/access-management-service -n ${{ steps.vars.outputs.NAMESPACE }} || true
